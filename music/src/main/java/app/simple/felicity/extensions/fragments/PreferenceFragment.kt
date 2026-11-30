@@ -1502,6 +1502,19 @@ abstract class PreferenceFragment : MediaFragment() {
                 }
         )
 
+        val crossfadeManualSkip = Preference(
+                title = R.string.crossfade_manual_skip,
+                summary = R.string.crossfade_manual_skip_summary,
+                icon = R.drawable.ic_crossfade,
+                type = PreferenceType.SWITCH,
+                onPreferenceAction = { view, callback ->
+                    CrossfadePreferences.setManualSkipEnabled((view as FelicitySwitch).isChecked)
+                },
+                valueProvider = Supplier {
+                    CrossfadePreferences.isManualSkipEnabled()
+                }
+        )
+
         preferences.add(decoderHeader)
         preferences.add(currentDecoder)
         preferences.add(fallbackToSWToggle)
@@ -1547,6 +1560,7 @@ abstract class PreferenceFragment : MediaFragment() {
         preferences.add(crossfadeToggle)
         preferences.add(crossfadeDuration)
         preferences.add(crossfadeAdaptive)
+        preferences.add(crossfadeManualSkip)
         preferences.add(replayGainHeader)
         preferences.add(autoReplayGainToggle)
         preferences.add(replayGainMode)

@@ -906,8 +906,24 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
         standby.playbackParameters = player.playbackParameters
         standby.skipSilenceEnabled = player.skipSilenceEnabled
         standby.setMediaItems(queue, nextIndex, 0L)
+        applyStandbyTagReplayGain(queue[nextIndex].mediaId)
         standby.prepare()
         Log.d(TAG, "Standby preloading next queue item: ${queue[nextIndex].mediaId}")
+    }
+
+    private fun applyStandbyTagReplayGain(mediaId: String) {
+        val audioId = mediaId.toLongOrNull() ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            val audio = audioRepository.getAudioById(audioId)
+            val db = if (EqualizerPreferences.isAutoReplayGainEnabled() && audio != null) {
+                parseReplayGainDb(audio, EqualizerPreferences.getReplayGainMode())
+            } else {
+                0f
+            }
+            if (standbyPlayer?.currentMediaItem?.mediaId == mediaId) {
+                standbyAudioProcessorManager.applyTagReplayGain(db)
+            }
+        }
     }
 
     private fun releaseStandbyPlayer() {
@@ -1751,8 +1767,10 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
                         } else {
                             0f
                         }
+                        // Only the active deck: the standby gets its own (next-track) gain in
+                        // syncStandbyToNextQueueItem, so a blend never plays the incoming song
+                        // at the outgoing song's gain.
                         audioProcessorManager.applyTagReplayGain(db)
-                        standbyAudioProcessorManager.applyTagReplayGain(db)
                         if (db != 0f) {
                             Log.d(TAG, "Auto-RG applied: ${db}dB for track: ${audio?.getProperTitle()}")
                         }
@@ -1945,16 +1963,9 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
         }
     }
 
-    private fun maybeStartCrossfade() {
-        if (!CrossfadePreferences.isCrossfadeEnabled()) return
-        if (isCrossfading) return
-        if (!player.isPlaying) return
-        if (MediaPlaybackManager.getCurrentOnlineTrack() != null) {
-            maybeOnlineFade()
-            return
-        }
-        if (!player.hasNextMediaItem()) return
-        if (UsbDacManager.isActive) return
+    /** True when the active output route can overlap two decks (Android shared mixer only). */
+    private fun isRouteEligibleForOverlap(): Boolean {
+        if (UsbDacManager.isActive) return false
         val requestedRoute = when (AudioPreferences.getOutputSink()) {
             AudioPreferences.SINK_AAUDIO ->
                 app.simple.felicity.engine.playback.DualPlayerOutputPolicy.RequestedRoute.AAUDIO
@@ -1969,15 +1980,45 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
             requested = requestedRoute,
             dualPlaybackOverlap = true
         )
-        // Only overlap via the dual-player AudioTrack standby when the active route is also
-        // Android's shared mixer; exclusive AAudio/Oboe/USB routes would otherwise silently
-        // downgrade to AudioTrack on promotion.
-        if (resolvedRoute == app.simple.felicity.engine.playback.DualPlayerOutputPolicy.ResolvedRoute.ANDROID_SHARED_MIXER &&
+        return !(resolvedRoute == app.simple.felicity.engine.playback.DualPlayerOutputPolicy.ResolvedRoute.ANDROID_SHARED_MIXER &&
             requestedRoute != app.simple.felicity.engine.playback.DualPlayerOutputPolicy.RequestedRoute.ANDROID &&
-            requestedRoute != app.simple.felicity.engine.playback.DualPlayerOutputPolicy.RequestedRoute.AUTOMATIC
-        ) {
+            requestedRoute != app.simple.felicity.engine.playback.DualPlayerOutputPolicy.RequestedRoute.AUTOMATIC)
+    }
+
+    /**
+     * Tries to turn a manual "next" into a crossfade. Only succeeds when everything needed is
+     * already in place (standby READY on the right item); returns false so the caller performs
+     * the normal instant skip otherwise.
+     */
+    private fun tryManualSkipCrossfade(): Boolean {
+        if (!CrossfadePreferences.isCrossfadeEnabled() || !CrossfadePreferences.isManualSkipEnabled()) return false
+        if (!::player.isInitialized || isCrossfading || !player.isPlaying) return false
+        if (MediaPlaybackManager.getCurrentOnlineTrack() != null) return false
+        if (player.repeatMode == Player.REPEAT_MODE_ONE) return false
+        if (!isRouteEligibleForOverlap()) return false
+        val standby = standbyPlayer ?: return false
+        val target = nextPlayableIndex()
+        if (target == C.INDEX_UNSET || target != player.nextMediaItemIndex || target == player.currentMediaItemIndex) return false
+        if (standby.currentMediaItemIndex != target || standby.playbackState != Player.STATE_READY) return false
+        val duration = player.duration
+        if (duration <= 0 || duration == C.TIME_UNSET) return false
+        val remaining = duration - player.currentPosition
+        if (remaining < DUAL_FADE_MIN_MS + DUAL_FADE_END_MARGIN_MS) return false
+        val fadeMs = CrossfadePreferences.getCrossfadeDurationMs()
+        beginCrossfade(fadeMs, manual = true)
+        return dualPlayerFadeJob != null
+    }
+
+    private fun maybeStartCrossfade() {
+        if (!CrossfadePreferences.isCrossfadeEnabled()) return
+        if (isCrossfading) return
+        if (!player.isPlaying) return
+        if (MediaPlaybackManager.getCurrentOnlineTrack() != null) {
+            maybeOnlineFade()
             return
         }
+        if (!player.hasNextMediaItem()) return
+        if (!isRouteEligibleForOverlap()) return
         // Crossfading resolved, short-lived YouTube stream URLs adds a lot of fragility
         // (a second resolve, in the middle of a fade, for a URL that might already be
         // close to expiring) for comparatively little benefit — local-queue tracks only.
@@ -2038,7 +2079,7 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
      * The standby queue is maintained by [syncStandbyToNextQueueItem], so this path does not
      * allocate a third ExoPlayer or perform a mid-track seek on the outgoing player.
      */
-    private fun beginCrossfade(fadeMs: Long) {
+    private fun beginCrossfade(fadeMs: Long, manual: Boolean = false) {
         val incoming = standbyPlayer ?: return
         val expectedNextIndex = nextPlayableIndex()
         val startIndex = player.currentMediaItemIndex
@@ -2103,7 +2144,7 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
                 delay(20L)
             }
 
-            val outgoingTailMs = trailingSilenceMs[outgoingItem.mediaId] ?: 0L
+            val outgoingTailMs = if (manual) 0L else (trailingSilenceMs[outgoingItem.mediaId] ?: 0L)
             val actualRemainingMs = (outgoing.duration - outgoingTailMs - outgoing.currentPosition).coerceAtLeast(1L)
             // Finish well before the outgoing track ends by itself. If the natural track change
             // wins the race, ExoPlayer starts the same item again from 0 on the outgoing deck
@@ -2192,6 +2233,11 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
                         }
                     }
                     runCatching { syncStandbyToNextQueueItem() }
+                    // The user asked to skip; if the blend could not run, still skip instantly.
+                    if (manual && isActive && player === outgoing && queueGeneration == startGeneration &&
+                        outgoing.currentMediaItemIndex == startIndex && outgoing.hasNextMediaItem()) {
+                        runCatching { outgoing.seekToNextMediaItem() }
+                    }
                 }
             }
         }.also { job ->
@@ -3382,6 +3428,21 @@ class FelicityPlayerService : MediaLibraryService(), SharedPreferences.OnSharedP
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands)
                 .build()
+        }
+
+        /**
+         * Intercepts "next" so it can crossfade into the preloaded standby track.
+         */
+        override fun onPlayerCommandRequest(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                playerCommand: Int
+        ): Int {
+            if (playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
+                playerCommand == Player.COMMAND_SEEK_TO_NEXT) {
+                if (tryManualSkipCrossfade()) return SessionResult.RESULT_INFO_SKIPPED
+            }
+            return super.onPlayerCommandRequest(session, controller, playerCommand)
         }
 
         /**

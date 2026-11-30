@@ -1099,7 +1099,13 @@ object MediaPlaybackManager {
         lastNavigationDirection = true
         val nextPos = findNextNonSkippedPosition(currentSongPosition)
         if (nextPos != null) {
-            mediaController?.seekTo(nextPos, 0L)
+            // The immediate next item goes through seekToNextMediaItem() so the service can
+            // crossfade into it; any other target is a plain jump.
+            if (mediaController?.nextMediaItemIndex == nextPos) {
+                mediaController?.seekToNextMediaItem()
+            } else {
+                mediaController?.seekTo(nextPos, 0L)
+            }
         } else if (mediaController?.hasNextMediaItem() == true) {
             mediaController?.seekToNextMediaItem()
         }

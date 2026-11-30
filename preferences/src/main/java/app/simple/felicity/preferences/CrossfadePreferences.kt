@@ -15,6 +15,7 @@ object CrossfadePreferences {
 
     const val CROSSFADE_ENABLED = "crossfade_enabled"
     const val CROSSFADE_ADAPTIVE = "crossfade_adaptive"
+    const val CROSSFADE_MANUAL_SKIP = "crossfade_manual_skip"
     private const val CROSSFADE_DURATION_MS = "crossfade_duration_ms"
 
     /** Minimum crossfade length selectable via the settings slider. */
@@ -63,5 +64,18 @@ object CrossfadePreferences {
     /** When on, the duration is tuned per song pair; the slider value acts as the maximum. */
     fun isAdaptiveEnabled(): Boolean {
         return SharedPreferences.getSharedPreferences().getBoolean(CROSSFADE_ADAPTIVE, false)
+    }
+
+    // ---------------------------------------------------------------------------------------------------------- //
+
+    fun setManualSkipEnabled(enabled: Boolean) {
+        SharedPreferences.getSharedPreferences().edit {
+            putBoolean(CROSSFADE_MANUAL_SKIP, enabled)
+        }
+    }
+
+    /** When on, pressing next while the following song is already preloaded blends into it. */
+    fun isManualSkipEnabled(): Boolean {
+        return SharedPreferences.getSharedPreferences().getBoolean(CROSSFADE_MANUAL_SKIP, true)
     }
 }
